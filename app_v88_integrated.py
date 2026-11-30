@@ -256,36 +256,6 @@ def update_source(source):
         )
 
 
-    # Inject after legacy integration so existing string replacements remain intact.
-    helpers = ast.parse("\ndef vix_snapshot():\n    if not token:\n        return {\"level\": None, \"change\": None, \"fresh\": False}\n    cached = st.session_state.get(\"vix_risk_snapshot\")\n    if cached and (now()-cached[0]).total_seconds()<30:\n        return cached[1]\n    result = {\"level\": None, \"change\": None, \"fresh\": False}\n    try:\n        q = quotes(token, [\"NSE_INDEX|India VIX\"]).get(\"NSE_INDEX|India VIX\", {})\n        level = n(q.get(\"last_price\"))\n        change = n(q.get(\"net_change\"))\n        if np.isfinite(level) and level > 0:\n            result[\"level\"] = float(level)\n            if np.isfinite(change) and level-change>0:\n                result[\"change\"] = float(100*change/(level-change))\n            result[\"fresh\"] = bool(fresh(q))\n    except Exception:\n        pass\n    st.session_state[\"vix_risk_snapshot\"] = (now(), result)\n    return result\n\ndef vix_panel():\n    v = vix_snapshot()\n    level = v[\"level\"]\n    a,b,c = st.columns(3)\n    a.metric(\"India VIX\", f\"{level:.2f}\" if level is not None else \"Unavailable\")\n    b.metric(\"VIX change %\", f\"{v['change']:+.2f}%\" if v[\"change\"] is not None else \"Unavailable\")\n    regime = \"UNVERIFIED\" if not v[\"fresh\"] else \"EXTREME\" if level>=25 else \"HIGH\" if level>=20 else \"NORMAL\"\n    c.metric(\"Volatility risk\", regime)\n    st.caption(\"VIX is not a CE/PE direction signal. New qualified calls are blocked at fresh VIX >=25. At 20–25, consider half normal risk; manual sizing remains unchanged. Missing/stale VIX is explicitly unverified.\")\n    if not v[\"fresh\"]:\n        st.warning(\"VIX freshness not verified; volatility gate cannot be evaluated.\")\n\n").body
-    insert_at = next((i for i, node in enumerate(tree.body) if not isinstance(node, (ast.Import, ast.ImportFrom)) and not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str))), len(tree.body))
-    helpers += ast.parse("\ndef vix_preference(v):\n    if not v[\"fresh\"]:\n        return \"UNVERIFIED\"\n    return \"ITM\" if v[\"level\"] < 15 else \"ATM\" if v[\"level\"] <= 20 else \"OTM\"\n\ndef strike_class(row, chain_frame):\n    spot = n(row.Spot)\n    strike = n(row.Strike)\n    if not np.isfinite([spot,strike]).all():\n        return \"UNKNOWN\"\n    strikes = sorted(set(chain_frame.Strike.dropna()))\n    if not strikes:\n        return \"UNKNOWN\"\n    atm = min(strikes, key=lambda k: (abs(k-spot),k))\n    if strike == atm:\n        return \"ATM\"\n    return \"ITM\" if (strike < spot if row.Side == \"CE\" else strike > spot) else \"OTM\"\n\ndef vix_rank_options(frame, chain_frame):\n    v = vix_snapshot()\n    preference = vix_preference(v)\n    frame = frame.copy()\n    frame[\"VIX Strike Type\"] = frame.apply(lambda row: strike_class(row,chain_frame),axis=1)\n    if preference != \"UNVERIFIED\":\n        frame = frame[frame[\"VIX Strike Type\"] == preference].copy()\n    return frame\n").body
-    tree.body[insert_at:insert_at] = helpers
-    found = {"dashboard": 0, "option_setup": 0, "scan": 0}
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "dashboard":
-            node.body.insert(0, ast.parse("if page == 'Home':\n    vix_panel()\n    st.write('Preferred strike: ' + vix_preference(vix_snapshot()))").body[0])
-            found["dashboard"] += 1
-        if isinstance(node, ast.FunctionDef) and node.name == "scan":
-            for parent in ast.walk(node):
-                for field, items in ast.iter_fields(parent):
-                    if not isinstance(items, list):
-                        continue
-                    for i, item in enumerate(items):
-                        if isinstance(item, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "options" for t in item.targets) and "z.sort_values" in ast.unparse(item.value):
-                            items[i:i] = ast.parse("z = vix_rank_options(z, c)").body
-                            found["scan"] += 1
-                            break
-        if isinstance(node, ast.FunctionDef) and node.name == "option_setup":
-            for i, item in enumerate(node.body):
-                if isinstance(item, ast.Return) and isinstance(item.value, ast.Dict):
-                    node.body[i:i] = ast.parse("vix = vix_snapshot()\nsafety['VIX risk gate'] = bool(not vix['fresh'] or vix['level'] < 25)\nsafety['VIX strike preference'] = vix_preference(vix) in ('UNVERIFIED', strike_class(o, c))\nsafe = bool(safe and safety['VIX risk gate'] and safety['VIX strike preference'])\nmetrics = dict(metrics, **{'Preferred Strike': vix_preference(vix), 'Strike Type': strike_class(o,c), 'India VIX': vix['level'], 'VIX Change %': vix['change'], 'VIX Verified': vix['fresh'], 'VIX Risk Multiplier Advisory': (0 if vix['level'] >= 25 else 0.5 if vix['level'] >= 20 else 1) if vix['fresh'] else None})").body
-                    found["option_setup"] += 1
-                    break
-    if found != {"dashboard": 1, "option_setup": 1, "scan": 1}:
-        raise RuntimeError("VIX integration verification failed")
-    ast.fix_missing_locations(tree)
-
     source = ast.unparse(tree)
 
     source = source.replace(

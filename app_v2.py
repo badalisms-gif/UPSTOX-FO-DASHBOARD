@@ -1282,6 +1282,70 @@ def show_news(result):
 # STEP 5: MASTER SCORING SYSTEM
 # =====================================
 
+
+def vix_snapshot():
+    if not token:
+        return {"level": None, "change": None, "fresh": False}
+    cached = st.session_state.get("vix_risk_snapshot")
+    if cached and (now()-cached[0]).total_seconds()<30:
+        return cached[1]
+    result = {"level": None, "change": None, "fresh": False}
+    try:
+        q = quotes(token, ["NSE_INDEX|India VIX"]).get("NSE_INDEX|India VIX", {})
+        level = n(q.get("last_price"))
+        change = n(q.get("net_change"))
+        if np.isfinite(level) and level > 0:
+            result["level"] = float(level)
+            if np.isfinite(change) and level-change>0:
+                result["change"] = float(100*change/(level-change))
+            result["fresh"] = bool(fresh(q))
+    except Exception:
+        pass
+    st.session_state["vix_risk_snapshot"] = (now(), result)
+    return result
+
+def vix_panel():
+    v = vix_snapshot()
+    level = v["level"]
+    a,b,c = st.columns(3)
+    a.metric("India VIX", f"{level:.2f}" if level is not None else "Unavailable")
+    b.metric("VIX change %", f"{v['change']:+.2f}%" if v["change"] is not None else "Unavailable")
+    regime = "UNVERIFIED" if not v["fresh"] else "EXTREME" if level>=25 else "HIGH" if level>=20 else "NORMAL"
+    c.metric("Volatility risk", regime)
+    st.caption("VIX is not a CE/PE direction signal. New qualified calls are blocked at fresh VIX >=25. At 20–25, consider half normal risk; manual sizing remains unchanged. Missing/stale VIX is explicitly unverified.")
+    if not v["fresh"]:
+        st.warning("VIX freshness not verified; volatility gate cannot be evaluated.")
+
+
+
+def vix_preference(v):
+    if not v["fresh"]:
+        return "UNVERIFIED"
+    return "ITM" if v["level"] < 15 else "ATM" if v["level"] <= 20 else "OTM"
+
+def strike_class(row, chain_frame):
+    spot = n(row.Spot)
+    strike = n(row.Strike)
+    if not np.isfinite([spot,strike]).all():
+        return "UNKNOWN"
+    strikes = sorted(set(chain_frame.Strike.dropna()))
+    if not strikes:
+        return "UNKNOWN"
+    atm = min(strikes, key=lambda k: (abs(k-spot),k))
+    if strike == atm:
+        return "ATM"
+    return "ITM" if (strike < spot if row.Side == "CE" else strike > spot) else "OTM"
+
+def vix_rank_options(frame, chain_frame):
+    v = vix_snapshot()
+    preference = vix_preference(v)
+    frame = frame.copy()
+    frame["VIX Strike Type"] = frame.apply(lambda row: strike_class(row,chain_frame),axis=1)
+    if preference != "UNVERIFIED":
+        frame = frame[frame["VIX Strike Type"] == preference].copy()
+    return frame
+
+
 def option_setup(
     o, checks, metrics,
     c, exp, symbol, old, news, origin,
@@ -1540,6 +1604,11 @@ def option_setup(
         and score >= 90
     )
 
+    vix = vix_snapshot()
+    safety["VIX risk gate"] = bool(not vix["fresh"] or vix["level"] < 25)
+    safety["VIX strike preference"] = vix_preference(vix) in ("UNVERIFIED", strike_class(o,c))
+    safe = bool(safe and safety["VIX risk gate"] and safety["VIX strike preference"])
+    metrics = dict(metrics, **{"India VIX": vix["level"], "Preferred Strike": vix_preference(vix), "Strike Type": strike_class(o,c), "VIX Verified": vix["fresh"]})
     return {
         "Symbol": symbol,
         "Key": o.Key,
@@ -1873,6 +1942,9 @@ def scan():
                 z.Delta.abs() - .55
             ).abs()
 
+            z = vix_rank_options(z, c)
+            if z.empty:
+                raise RuntimeError('No eligible VIX preferred strike')
             options = z.sort_values(
                 ["Spread %", "Distance", "Volume"],
                 ascending=[True, True, False]
@@ -2387,6 +2459,9 @@ def show_common_watchlist(opened):
     else None
 )
 def dashboard():
+    if page == 'Home':
+        vix_panel()
+        st.write('Preferred strike: ' + vix_preference(vix_snapshot()))
     reset_day()
 
     status = (
